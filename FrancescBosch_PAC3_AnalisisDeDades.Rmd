@@ -1,0 +1,614 @@
+---
+title: "Visual analytics of hotel bookings data"
+author: "Julià Minguillón"
+date: "April 2025"
+output:
+  pdf_document: default
+  html_document: default
+---
+```{r setup, include=FALSE}
+#Comanda per instalar ggmosaic
+#install.packages(
+#  "ggmosaic",
+#  repos = c(
+#    "https://haleyjeppson.r-universe.dev",
+#    "https://cloud.r-project.org"
+#  )
+#)
+
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Load packages
+
+```{r packages}
+library("ggmosaic")
+library("ggplot2")
+library("fitdistrplus")
+library("MASS")
+library("survival")
+library("ggstatsplot")
+library("tidyverse")
+library("dplyr")
+library("lubridate")
+library("scales")
+install.packages("conflicted")
+library(conflicted)
+
+conflicts_prefer(dplyr::filter)
+conflicts_prefer(dplyr::lag)
+conflicts_prefer(dplyr::select)
+conflicts_prefer(scales::discard)
+```
+
+## Data loading and dimensions (N x M)
+
+```{r load data}
+x=read.csv("hotel_bookings.csv", stringsAsFactors = T)
+dim(x)
+```
+## Data cleansing
+
+```{r setup_data}
+  x=x[x$adults<10,]
+  x=x[x$children<4,]
+  x=x[x$babies<9,]
+  x=x[x$adr>=0 & x$adr<1000,]
+  
+  x[is.na(x$children),'children']=0
+  x=x[x$adr>0 & 
+    (x$stays_in_week_nights+x$stays_in_weekend_nights)>0 & 
+    (x$adults+x$children+x$babies)>0 & 
+    !is.na(x$children),]
+  x = x[x$deposit_type != "Non Refund", ]
+  
+  x$tipo=ifelse(x$stays_in_weekend_nights==0, "work",
+       ifelse(x$stays_in_week_nights==0, "weekend",
+       ifelse(x$stays_in_week_nights==1 & wday(x$dia)==6, "weekend",
+       ifelse(x$stays_in_week_nights==5 & 
+              (x$stays_in_weekend_nights==3 |
+               x$stays_in_weekend_nights==4), "package",
+       ifelse(x$stays_in_week_nights<=5 & 
+              x$stays_in_weekend_nights<3, "work+rest",
+       "rest")))))
+  
+```
+
+```{r setup_data}
+# Crear columna arrival_date amb data d'arribada
+x <- x %>%
+  mutate(
+    arrival_date = lubridate::parse_date_time(
+      paste(arrival_date_day_of_month, arrival_date_month, arrival_date_year),
+      orders = c("d B Y", "d b Y"),
+      quiet = TRUE
+    )
+  ) %>%
+  filter(!is.na(arrival_date)) %>%
+  mutate(
+    year  = lubridate::year(arrival_date),
+    month = lubridate::month(arrival_date, label = TRUE, abbr = TRUE),
+    week  = lubridate::isoweek(arrival_date),
+    yday  = lubridate::yday(arrival_date),
+    wday  = lubridate::wday(arrival_date, label = TRUE, abbr = TRUE),
+    #Columna per mostrar en format dd-mm-yyyy
+    arrival_date_fmt = format(arrival_date, "%d-%m-%Y")
+  )
+```
+
+```{r label_cancelacions}
+#Etiquetes per cancelacions
+x <- x %>%
+  mutate(
+    cancelacio = factor(
+      is_canceled,
+      levels = c(0, 1),
+      labels = c("No cancelat", "Cancelat")
+    )
+  )
+```
+
+```{r cancel_rate}
+# Taxa global de cancelacio
+cancel_overall <- x %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves
+  )
+
+cancel_overall
+
+```
+
+```{r cancel_hotel_resort}
+# Taxa de cancelacio per tipus d'hotel
+cancel_by_hotel <- x %>%
+  group_by(hotel) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  )
+
+cancel_by_hotel
+
+```
+
+```{r cancel_hotel_resort_plot}
+ggplot(cancel_by_hotel, aes(x = hotel, y = taxa_cancelacio, fill = hotel)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Comparació de la taxa de cancel·lació per tipus d'hotel",
+    x = "Tipus d'hotel",
+    y = "Taxa de cancel·lació"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r cancel_seson_month_table}
+# Taxa de cancel·lació per mes (global)
+cancel_by_month <- x %>%
+  group_by(month) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  )
+
+cancel_by_month
+```
+
+```{r cancel_seasonality_month_plot}
+# Gràfic: taxa de cancel·lació per mes (global)
+ggplot(cancel_by_month, aes(x = month, y = taxa_cancelacio, group = 1)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Taxa de cancel·lació per mes (estacionalitat)",
+    x = "Mes d'arribada",
+    y = "Taxa de cancel·lació"
+  )
+```
+
+```{r cancel_seasonality_month_hotel_table}
+# Taxa de cancel·lació per mes i tipus d'hotel
+cancel_by_month_hotel <- x %>%
+  group_by(hotel, month) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  )
+
+cancel_by_month_hotel
+```
+
+```{r cancel_seasonality_month_hotel_table}
+# Taxa de cancelació per mes i tipus d'hotel
+ggplot(cancel_by_month_hotel, aes(x = month, y = taxa_cancelacio, group = hotel, color = hotel)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Taxa de cancel·lació per mes i tipus d'hotel",
+    x = "Mes d'arribada",
+    y = "Taxa de cancel·lació",
+    color = "Tipus d'hotel"
+  )
+```
+
+```{r cancel_seasonality_heatmap_hotel_month}
+# Heat map de taxa de cancel·lació per mes i hotel
+ggplot(cancel_by_month_hotel, aes(x = month, y = hotel, fill = taxa_cancelacio)) +
+  geom_tile() +
+  scale_fill_gradient(
+    low = "white",
+    high = "darkorange",
+    labels = scales::percent_format()
+  ) +
+  theme_light() +
+  labs(
+    title = "Heatmap de la taxa de cancel·lació (mes × tipus d'hotel)",
+    x = "Mes d'arribada",
+    y = "Tipus d'hotel",
+    fill = "Taxa cancel·lació"
+  )
+```
+
+```{r cancel_leadtime_bins_table}
+# Crear trams de lead time i calcular taxa de cancel·lació
+cancel_by_lead_bin <- x %>%
+  mutate(
+    lead_bin = cut(
+      lead_time,
+      breaks = c(-Inf, 0, 7, 14, 30, 60, 120, 240, Inf),
+      labels = c("0", "1–7", "8–14", "15–30", "31–60", "61–120", "121–240", "241+")
+    )
+  ) %>%
+  group_by(lead_bin) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  )
+
+cancel_by_lead_bin
+```
+
+```{r cancel_leadtime_bins_plot}
+# Gràfic: taxa de cancel·lació per trams de lead time
+ggplot(cancel_by_lead_bin, aes(x = lead_bin, y = taxa_cancelacio, group = 1)) +
+  geom_line() +
+  geom_point() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Taxa de cancel·lació segons el lead time",
+    x = "Lead time (dies, trams)",
+    y = "Taxa de cancel·lació"
+  )
+```
+
+```{r cancel_leadtime_boxplot}
+# Boxplot del lead time segons cancel·lació
+ggplot(x, aes(x = cancelacio, y = lead_time)) +
+  geom_boxplot() +
+  theme_light() +
+  labs(
+    title = "Distribució del lead time segons l'estat de la reserva",
+    x = "Estat de la reserva",
+    y = "Lead time (dies)"
+  )
+```
+
+
+```{r cancel_by_deposit_table}
+# Taula: taxa de cancel·lació segons tipus de dipòsit
+with(x, table(deposit_type, is_canceled))
+prop.table(with(x, table(deposit_type, is_canceled)), 1)
+```
+
+
+```{r cancel_by_deposit_table}
+# Taxa de cancel·lació segons tipus de dipòsit. Excloent les de tipus No Refund
+cancel_by_deposit <- x %>%
+  filter(deposit_type != "Non Refund") %>%   # eliminar Non Refund
+  group_by(deposit_type) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(taxa_cancelacio))
+
+cancel_by_deposit
+```
+
+```{r cancel_by_deposit_plot}
+# Gràfic: taxa de cancel·lació segons tipus de dipòsit
+ggplot(cancel_by_deposit,
+       aes(x = reorder(deposit_type, taxa_cancelacio),
+           y = taxa_cancelacio,
+           fill = deposit_type)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Efecte del tipus de dipòsit sobre la taxa de cancel·lació",
+    x = "Tipus de dipòsit",
+    y = "Taxa de cancel·lació"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r cancel_by_deposit_stacked}
+ggplot(
+  x %>% filter(deposit_type != "Non Refund"),
+  aes(x = deposit_type, fill = cancelacio)
+) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Distribució de cancel·lacions segons tipus de dipòsit (sense Non Refund)",
+    x = "Tipus de dipòsit",
+    y = "Proporció",
+    fill = "Estat de la reserva"
+  )
+```
+
+```{r cancel_by_channel_table}
+# Volum i taxa de cancel·lació per canal de distribució
+cancel_by_channel <- x %>%
+  filter(distribution_channel != "Undefined") %>%
+  group_by(distribution_channel) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(taxa_cancelacio))
+
+cancel_by_channel
+```
+
+```{r cancel_by_channel_rate_plot}
+# Taxa de cancelació per canal
+ggplot(cancel_by_channel,
+       aes(x = reorder(distribution_channel, taxa_cancelacio),
+           y = taxa_cancelacio,
+           fill = distribution_channel)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Taxa de cancelació per canal de distribució",
+    x = "Canal de distribució",
+    y = "Taxa de cancelació"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r cancel_by_channel_stacked}
+# Proporció cancelada vs no cancelada per canal
+ggplot(
+  x %>% filter(distribution_channel != "Undefined"),
+  aes(x = distribution_channel, fill = cancelacio)
+) +
+  geom_bar(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Distribució de cancel·lacions per canal de distribució",
+    x = "Canal de distribució",
+    y = "Proporció",
+    fill = "Estat de la reserva"
+  )
+```
+
+```{r cancel_by_country_table}
+min_reserves <- 1000
+
+cancel_by_country <- x %>%
+  filter(!is.na(country), country != "") %>%   # neteja bàsica
+  group_by(country) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  ) %>%
+  filter(total_reserves >= min_reserves) %>%    # llindar mínim
+  arrange(desc(taxa_cancelacio))
+
+cancel_by_country
+```
+
+```{r cancel_by_country_plot}
+min_reserves <- 1000
+
+ggplot(cancel_by_country %>% slice_head(n = 10),
+       aes(x = reorder(country, taxa_cancelacio),
+           y = taxa_cancelacio)) +
+  geom_col(fill = "darkorange") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = paste0(
+      "5 països amb major taxa de cancel·lació"),
+    x = "País",
+    y = "Taxa de cancel·lació"
+  )
+```
+
+```{r cancel_by_country_lowest}
+min_reserves <- 1000
+
+low_cancel_countries <- x %>%
+  filter(!is.na(country), country != "") %>%
+  group_by(country) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  ) %>%
+  filter(total_reserves >= min_reserves) %>%   
+  arrange(taxa_cancelacio) %>%                
+  slice_head(n = 10)
+
+low_cancel_countries
+```
+
+```{r cancel_by_country_lowest_plot}
+ggplot(low_cancel_countries,
+       aes(x = reorder(country, -taxa_cancelacio),
+           y = taxa_cancelacio)) +
+  geom_col(fill = "darkorange") +
+  coord_flip() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = paste0(
+      "Top 10 països amb menor taxa de cancel·lació (mín. ",
+      min_reserves, " reserves)"
+    ),
+    x = "País",
+    y = "Taxa de cancel·lació"
+  )
+```
+
+```{r cancel_by_trip_type_table}
+cancel_by_tipo <- x %>%
+  filter(!is.na(tipo)) %>%   # seguretat
+  group_by(tipo) %>%
+  summarise(
+    total_reserves = n(),
+    reserves_cancelades = sum(is_canceled == 1, na.rm = TRUE),
+    taxa_cancelacio = reserves_cancelades / total_reserves,
+    .groups = "drop"
+  ) %>%
+  arrange(desc(taxa_cancelacio))
+
+cancel_by_tipo
+```
+
+```{r cancel_by_trip_type_plot}
+ggplot(cancel_by_tipo,
+       aes(x = reorder(tipo, taxa_cancelacio),
+           y = taxa_cancelacio,
+           fill = tipo)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Taxa de cancel·lació segons el tipus de viatge",
+    x = "Tipus de viatge",
+    y = "Taxa de cancel·lació"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r weighted_cancel_rate_by_hotel}
+# Taxa de cancel·lació ponderada per la llargària de l'estada (nits)
+cancel_by_hotel_weighted <- x %>%
+  mutate(
+    nits = stays_in_week_nights + stays_in_weekend_nights
+  ) %>%
+  filter(!is.na(nits), nits > 0) %>%
+  group_by(hotel) %>%
+  summarise(
+    total_reserves = n(),
+    total_nits = sum(nits, na.rm = TRUE),
+    nits_cancelades = sum(nits * (is_canceled == 1), na.rm = TRUE),
+    nits_no_cancelades = total_nits - nits_cancelades,
+    taxa_cancelacio_ponderada = nits_cancelades / total_nits,
+    .groups = "drop"
+  )
+
+cancel_by_hotel_weighted
+```
+
+```{r weighted_cancel_rate_by_hotel_plot}
+ggplot(cancel_by_hotel_weighted,
+       aes(x = hotel, y = taxa_cancelacio_ponderada, fill = hotel)) +
+  geom_col() +
+  scale_y_continuous(labels = scales::percent_format()) +
+  theme_light() +
+  labs(
+    title = "Taxa de cancel·lació ponderada per nits d'estada",
+    x = "Tipus d'hotel",
+    y = "Taxa de cancel·lació (ponderada per nits)"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r tables_high_cancel_chance}
+
+taula_grup1 <- x %>%
+  filter(
+    country %in% c("PRT", "ITA", "BRA"),
+    distribution_channel == "TA/TO",
+    lead_time > 14
+  )
+#taula_grup1
+
+write.csv(
+  taula_grup1,
+  file = "reserves_cancel_high_chance.csv",
+  row.names = FALSE
+)
+
+```
+
+```{r tables_low_cancel_chance}
+taula_grup2 <- x %>%
+  filter(
+    country %in% c("DEU", "FRA", "NLD", "AUT"),
+    distribution_channel != "TA/TO",
+    lead_time < 14
+  )
+#taula_grup2
+
+write.csv(
+  taula_grup2,
+  file = "reserves_cancel_low_chance.csv",
+  row.names = FALSE
+)
+```
+
+```{r table_resum_high_low_chance}
+resum_grups <- bind_rows(
+  taula_grup1 %>%
+    summarise(
+      grup = "Alta cancelació",
+      total = n(),
+      cancelades = sum(is_canceled == 1, na.rm = TRUE)
+    ),
+  taula_grup2 %>%
+    summarise(
+      grup = "Baixa cancelació",
+      total = n(),
+      cancelades = sum(is_canceled == 1, na.rm = TRUE)
+    )
+) %>%
+  mutate(
+    taxa_cancelacio = cancelades / total
+  )
+
+resum_grups
+```
+```{r plot_resum_high_low_chance}
+ggplot(resum_grups,
+       aes(x = grup, y = taxa_cancelacio, fill = grup)) +
+  geom_col(width = 0.6) +
+  scale_y_continuous(labels = percent_format()) +
+  theme_light() +
+  labs(
+    title = "Comparació de la taxa de cancel·lació entre dos grups de reserves",
+    x = "Grup de reserves",
+    y = "Taxa de cancel·lació"
+  ) +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 10, hjust = 0.5)
+  )
+```
+
+```{r plot_high_low_chance}
+resum_long <- resum_grups %>%
+  transmute(
+    grup,
+    Cancelat = cancelades,
+    `No cancelat` = total - cancelades
+  ) %>%
+  tidyr::pivot_longer(
+    cols = c("Cancelat", "No cancelat"),
+    names_to = "estat",
+    values_to = "n"
+  )
+
+ggplot(resum_long, aes(x = grup, y = n, fill = estat)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = percent_format()) +
+  theme_light() +
+  labs(
+    title = "Distribució de cancel·lacions per grup",
+    x = "Grup de reserves",
+    y = "Proporció",
+    fill = "Estat"
+  )
+```
